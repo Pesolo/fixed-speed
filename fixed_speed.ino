@@ -79,20 +79,21 @@ const int CHART_N = sizeof(CHART) / sizeof(CHART[0]);
 // --- pressure transducer (0.5-4.5 V / 200 PSI, 10k+20k divider)
 const float P_DIVIDER = (10000.0f + 20000.0f) / 20000.0f;
 const float P_V0 = 0.5f, P_V1 = 4.5f, P_FULL = 200.0f;
-const float P_ALPHA = 0.3f;
+const float P_ALPHA = 0.2f;
 // ESP32 ADC1 with 11 dB attenuation: valid sensor voltage range is 0..3.6 V.
 const float SENSOR_V_MIN = 0.0f, SENSOR_V_MAX = 3.6f;
 
 // --- speed (tach)
-const float PULSES_PER_REV = 1.0f;
-const float WHEEL_DIAMETER_IN = 17.0f;             
-const float WHEEL_DIAMETER_M  = WHEEL_DIAMETER_IN * 0.0254f;
-const float WHEEL_CIRC_M      = PI * WHEEL_DIAMETER_M;
-const float SPEED_ALPHA    = 0.02f;
-const uint32_t MIN_PERIOD_US    = 2000;
-const uint32_t STOP_TIMEOUT_US  = 5000000;
-// TEMPORARY: bypass the tach and use a fixed speed. Set to false to restore the wheel sensor.
-const bool  USE_FIXED_SPEED = true;
+// --- speed (push-button style pulse counting)
+const float    PULSES_PER_REV   = 4.0f;
+const float    WHEEL_DIAMETER_IN = 17.0f;
+const float    WHEEL_DIAMETER_M  = WHEEL_DIAMETER_IN * 0.0254f;
+const float    WHEEL_CIRC_M      = PI * WHEEL_DIAMETER_M;
+const uint32_t SPEED_WINDOW_MS   = 2000;
+const uint32_t TACH_DEBOUNCE_US  = 20000;   // 20 ms, tune for your sensor
+const float    SPEED_ALPHA       = 0.3f;
+const int      TACH_INPUT_MODE   = INPUT; // use INPUT if you rely only on an external pull-up
+const bool  USE_FIXED_SPEED = false;        // was true; false enables the real sensor
 const float FIXED_SPEED_KMH = 3.0f;
 const float FIXED_SPEED_MPS = FIXED_SPEED_KMH / 3.6f;
 
@@ -111,7 +112,7 @@ const float MIN_SPEED_MPS = 0.05f;
 const float REGULATOR_PSI = 50.0f;
 const float P_MIN = 1.0f;
 const float P_MAX = REGULATOR_PSI - 5.0f;
-const float HYST = 0.5f;
+const float HYST = 1.0f;
 const uint32_t PUMP_MIN_DWELL_MS = 2000;
 
 // --- protection
@@ -119,8 +120,6 @@ const uint32_t PUMP_MIN_DWELL_MS = 2000;
 // When false, no temperature reading or temperature trip is required for operation.
 const bool HAVE_TEMP_SENSOR  = false;
 const bool HAVE_LEVEL_SENSOR = true;
-const float OVERPRESSURE_PSI        = REGULATOR_PSI;
-const float OVERPRESSURE_MOVING_PSI = REGULATOR_PSI;
 const float PUMP_TEMP_MAX_C         = 70.0f;
 
 // =====================================================
@@ -159,19 +158,25 @@ float pressurePsi = 0, pressureSensorV = 0, pumpTempC = NAN;
 float speedMps = 0, distanceM = 0;
 float flowLpm = 0, litresTotal = 0;
 float targetFlowLpm = 0, pressureTargetPsi = 0;
+uint32_t speedPulseCount = 0;
+float speedRpm = 0;
 
 // Circulation pump timer
-const uint32_t CIRCULATE_PUMP_TIME_MS = 120000; // 2 minutes
+const uint32_t CIRCULATE_PUMP_TIME_MS = 60000; // 1 min 
 
 bool circulatePumpActive = false;
 bool circulatePumpFinished = false;
 unsigned long circulatePumpStarted = 0;
+volatile bool circulateRestartRequest = false;  // set by MQTT task, consumed in loop()
+
 
 // Battery-low confirmation timer
 const uint32_t BATTERY_LOW_CONFIRM_MS = 60000; // 1 minute
 
 bool batteryLowTiming = false;
 uint32_t batteryLowSince = 0;
+const float BATTERY_RESUME_PCT = 25.0f;   // must recover above this to clear the trip (tune)
+bool batteryBlocked = false;
 // =====================================================
 // 3. VALVE MOVEMENT AND OPTIONAL SENSORS
 // =====================================================
@@ -296,7 +301,7 @@ float readPumpTempC() {
 bool waterLevelLow();
 
 float overpressureLimitPsi() {
-  return valveMoving() ? OVERPRESSURE_MOVING_PSI : OVERPRESSURE_PSI;
+ return REGULATOR_PSI;;
 }
 
 // =====================================================
@@ -321,16 +326,55 @@ void readBattery() {
   batteryPct = batteryPercent(batteryV);
 }
 
+// Fresh reading taken only while the pump is OFF, right before it would start.
+bool batteryOkToStartPump() {
+  readBattery();
+  if (batteryPct <= BATTERY_STANDBY_PCT) {
+    batteryBlocked = true;
+    return false;
+  }
+  return true;
+}
+
 void readPressure() {
   static bool ready = false;
-  uint32_t
- sum = 0;
-  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(PIN_PRESSURE);
-  pressureSensorV = (sum / 16.0f) / 1000.0f * P_DIVIDER;
 
-  float raw = (P_FULL / (P_V1 - P_V0)) * (pressureSensorV - P_V0);
+  uint32_t samples[9];
+
+  // Collect 9 ADC voltage samples
+  for (int i = 0; i < 9; i++) {
+    samples[i] = analogReadMilliVolts(PIN_PRESSURE);
+    delayMicroseconds(1000);
+  }
+
+  // Sort samples
+  for (int i = 0; i < 8; i++) {
+    for (int j = i + 1; j < 9; j++) {
+      if (samples[j] < samples[i]) {
+        uint32_t temp = samples[i];
+        samples[i] = samples[j];
+        samples[j] = temp;
+      }
+    }
+  }
+
+  // Median of 9 samples
+  float adcVoltage = samples[4] / 1000.0f;
+
+  // Convert divider voltage to sensor voltage
+  pressureSensorV = adcVoltage * P_DIVIDER;
+
+  // Convert voltage to PSI
+  float raw = (P_FULL / (P_V1 - P_V0)) *
+              (pressureSensorV - P_V0);
+
   raw = constrain(raw, 0.0f, P_FULL);
-  pressurePsi = ready ? pressurePsi + P_ALPHA * (raw - pressurePsi) : raw;
+
+  // EMA filtering
+  pressurePsi = ready
+    ? pressurePsi + P_ALPHA * (raw - pressurePsi)
+    : raw;
+
   ready = true;
 }
 
@@ -363,53 +407,83 @@ const char* waterState() {
 // 5. SPEED AND FLOW
 // =====================================================
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-volatile uint32_t lastPulseUs = 0, periodUs = 0, speedPulses = 0;
+volatile uint32_t windowPulses = 0;
+volatile uint32_t lastEdgeUs   = 0;
+volatile int      lastLevel    = HIGH;
 
 void IRAM_ATTR tachISR() {
   uint32_t now = micros();
-  portENTER_CRITICAL_ISR(&mux);
-  uint32_t dt = now - lastPulseUs;
-  if (lastPulseUs == 0 || dt >= MIN_PERIOD_US) {
-    periodUs = (lastPulseUs != 0 && dt <= STOP_TIMEOUT_US) ? dt : 0;
-    lastPulseUs = now;
-    speedPulses++;
-  }
-  portEXIT_CRITICAL_ISR(&mux);
+  if (now - lastEdgeUs < TACH_DEBOUNCE_US) return;
+  lastEdgeUs = now;
+  int level = digitalRead(PIN_TACH);
+  if (level == LOW && lastLevel == HIGH) windowPulses++;   // real HIGH->LOW only
+  lastLevel = level;
 }
-
 
 void updateSpeed() {
   if (USE_FIXED_SPEED) {
     static uint32_t lastMs = 0;
     uint32_t now = millis();
+
     speedMps = FIXED_SPEED_MPS;
-    // Simulated distance, counted only while actually spraying.
-    if (sprayActive && lastMs != 0) distanceM += speedMps * (now - lastMs) / 1000.0f;
+    speedRpm = 0;
+    speedPulseCount = 0;
+
+    if (sprayActive && lastMs != 0) {
+      distanceM += speedMps * (now - lastMs) / 1000.0f;
+    }
+
     lastMs = now;
     return;
   }
-  
-  static float filtPeriod = 0;
-  static bool ready = false;
-  static uint32_t lastCount = 0;
-  uint32_t period, last, count;
-  portENTER_CRITICAL(&mux);
-  period = periodUs; last = lastPulseUs; count = speedPulses;
-  portEXIT_CRITICAL(&mux);
-  distanceM = count * WHEEL_CIRC_M / PULSES_PER_REV;
-  uint32_t gap = micros() - last;
-  if (last == 0 || gap > STOP_TIMEOUT_US) {
-    speedMps = 0; ready = false;
-    portENTER_CRITICAL(&mux); periodUs = 0; portEXIT_CRITICAL(&mux);
+
+  static uint32_t lastWindowMs = 0;
+  static uint32_t totalPulses  = 0;
+  static float emaRpm = 0;
+  static bool emaInit = false, started = false;
+
+  uint32_t now = millis();
+
+  if (!started) {
+    lastWindowMs = now;
+    started = true;
     return;
   }
-  if (period == 0) { speedMps = 0; return; }
-  if (count != lastCount) {
-    filtPeriod = ready ? filtPeriod + SPEED_ALPHA * ((float)period - filtPeriod) : (float)period;
-    ready = true; lastCount = count;
+
+  uint32_t elapsed = now - lastWindowMs;
+  if (elapsed < SPEED_WINDOW_MS) return;
+
+  lastWindowMs = now;
+
+  uint32_t count;
+
+  portENTER_CRITICAL(&mux);
+  count = windowPulses;
+  windowPulses = 0;
+  portEXIT_CRITICAL(&mux);
+
+  // Save values for printing elsewhere in loop()
+  speedPulseCount = count;
+
+  totalPulses += count;
+  distanceM = totalPulses * WHEEL_CIRC_M / PULSES_PER_REV;
+
+  float rpm = (count * 60000.0f) /
+              (PULSES_PER_REV * (float)elapsed);
+
+  if (count == 0) {
+    emaRpm = 0;
+    emaInit = false;
+  } else if (!emaInit) {
+    emaRpm = rpm;
+    emaInit = true;
+  } else {
+    emaRpm = SPEED_ALPHA * rpm +
+             (1.0f - SPEED_ALPHA) * emaRpm;
   }
-  float us = ((float)gap > filtPeriod) ? (float)gap : filtPeriod;
-  speedMps = (1e6f / us) / PULSES_PER_REV * WHEEL_CIRC_M;
+
+  speedRpm = emaRpm;
+  speedMps = (emaRpm / 60.0f) * WHEEL_CIRC_M;
 }
 
 pcnt_unit_handle_t flowUnit = NULL;
@@ -493,81 +567,67 @@ void updateFlow() {
 }
 
 void updateCirculatePump() {
-
-  // Circulation mode must be active and valve movement completed.
-  if (activeMode != MODE_CIRCULATE ||
-      valveState != VALVE_IDLE ||
-      trip != TRIP_NONE) {
-
+  // Left circulate or valve moving: forget the old cycle.
+  if (activeMode != MODE_CIRCULATE || valveState != VALVE_IDLE) {
     circulatePumpActive = false;
+    circulatePumpFinished = false;
+    circulateRestartRequest = false;
     setPump(false);
     return;
   }
 
-  // Do not restart after the 2-minute cycle has finished.
-  if (circulatePumpFinished) {
+  if (trip != TRIP_NONE) {
+    circulatePumpActive = false;
+    circulateRestartRequest = false;
     setPump(false);
     return;
   }
 
-  // Start circulation pump timer once.
+  // A press only counts if the previous cycle has finished.
+  if (circulateRestartRequest) {
+    circulateRestartRequest = false;
+    if (circulatePumpFinished) circulatePumpFinished = false;
+  }
+
+  if (circulatePumpFinished) { setPump(false); return; }
+
   if (!circulatePumpActive) {
-
+    if (!batteryOkToStartPump()) return;   // trip is raised next cycle
     circulatePumpActive = true;
     circulatePumpStarted = millis();
-
     setPump(true);
     return;
   }
 
-  // Stop permanently after 2 minutes.
   if (millis() - circulatePumpStarted >= CIRCULATE_PUMP_TIME_MS) {
-
     setPump(false);
     circulatePumpActive = false;
     circulatePumpFinished = true;
   }
 }
+
 void controlPump() {
+  if (activeMode == MODE_CIRCULATE) { updateCirculatePump(); return; }
 
-  // Circulation pump is controlled by its own 2-minute timer.
-  if (activeMode == MODE_CIRCULATE) {
-    updateCirculatePump();
-    return;
-  }
-
-  // All other non-spray modes keep the pump off.
   if (!sprayActive) {
     setPump(false);
     circulatePumpActive = false;
     return;
   }
 
-  // Normal spray pressure control.
   bool want = pumpOn;
+  if (pressurePsi < pressureTargetPsi - HYST)      want = true;
+  else if (pressurePsi > pressureTargetPsi + HYST) want = false;
 
-  if (pressurePsi < pressureTargetPsi - HYST)
-    want = true;
-
-  else if (pressurePsi > pressureTargetPsi + HYST)
-    want = false;
-
-  if (want != pumpOn &&
-      (!sprayActive ||
-       millis() - lastPumpChange >= PUMP_MIN_DWELL_MS)) {
-
+  if (want != pumpOn && millis() - lastPumpChange >= PUMP_MIN_DWELL_MS) {
+    if (want && !batteryOkToStartPump()) return;   // trip is raised next cycle
     setPump(want);
   }
 }
 
 Trip checkTrips() {
 
-  // Reset battery timer if another safety trip is already active.
-  if (trip != TRIP_NONE && trip != TRIP_BATTERY_LOW) {
-    batteryLowTiming = false;
-  }
-
-  // Pressure and sensor safety checks remain immediate.
+  // Pressure sensor and wiring safety checks remain immediate.
   if (pressureSensorV < SENSOR_V_MIN ||
       pressureSensorV > SENSOR_V_MAX)
     return TRIP_SENSOR_FAULT;
@@ -586,36 +646,12 @@ Trip checkTrips() {
   if (HAVE_LEVEL_SENSOR && waterLevelLow())
     return TRIP_WATER_LOW;
 
-
-  // Battery trip has already activated.
-  // Keep it active until battery percentage recovers.
-  if (trip == TRIP_BATTERY_LOW) {
-
-    if (batteryPct <= BATTERY_STANDBY_PCT) {
-      return TRIP_BATTERY_LOW;
-    }
-
-    batteryLowTiming = false;
-    return TRIP_NONE;
-  }
-
-
-  // Only monitor low battery when the pump is running
-  // and there is currently no safety trip.
-  if (trip == TRIP_NONE && batteryPct <= BATTERY_STANDBY_PCT) {
-
-    if (!batteryLowTiming) {
-      if (pumpOn) {                      // timer can only START under pump load
-        batteryLowTiming = false;
-        batteryLowSince = millis();
-      }
-    } else if (millis() - batteryLowSince >= BATTERY_LOW_CONFIRM_MS) {
-      batteryLowTiming = false;
-      return TRIP_BATTERY_LOW;
-    }
-
-  } else {
-    batteryLowTiming = false;            // battery recovered, or another trip active
+  // Battery: batteryBlocked is set by batteryOkToStartPump() when a rested,
+  // pump-off reading is at or below BATTERY_STANDBY_PCT. The trip then holds
+  // until the battery recovers to BATTERY_RESUME_PCT (hysteresis).
+  if (trip == TRIP_BATTERY_LOW || batteryBlocked) {
+    if (batteryPct < BATTERY_RESUME_PCT) return TRIP_BATTERY_LOW;
+    batteryBlocked = false;
   }
 
   return TRIP_NONE;
@@ -680,7 +716,6 @@ void publishTelemetry() {
   j += ",\"flow_lpm\":" + num(flowLpm, 1);
   j += ",\"flow_target_lpm\":" + num(targetFlowLpm, 1);
   j += ",\"setpoint_l_per_m2\":" + num(setpointLpm, 2);
-  j += ",\"width_m\":" + num(APPLICATION_WIDTH_M, 2);
   j += ",\"reference_pressure_psi\":" + num(REFERENCE_PRESSURE_PSI, 1);
   j += ",\"reference_flow_lpm\":" + num(REFERENCE_FLOW_LPM, 1);
   j += ",\"applied_l_per_m2\":" + num(applied, 2);
@@ -741,7 +776,7 @@ if (!strcmp(cmd, "setpoint")) {
   requestedMode = MODE_STANDBY;
 
 } else if (!strcmp(cmd, "circulate") && commandOn) {
-
+  circulateRestartRequest = true;   // ignored unless the 2 min cycle has finished
   requestedMode = MODE_CIRCULATE;
 
 } else if (!strcmp(cmd, "fill") && commandOn) {
@@ -799,8 +834,11 @@ void setup() {
   analogSetPinAttenuation(PIN_BATTERY, ADC_11db);
   analogSetPinAttenuation(PIN_PRESSURE, ADC_11db);
 
-  pinMode(PIN_TACH, INPUT_PULLUP);
-  if (!USE_FIXED_SPEED) attachInterrupt(digitalPinToInterrupt(PIN_TACH), tachISR, FALLING);
+  pinMode(PIN_TACH, TACH_INPUT_MODE);
+  if (!USE_FIXED_SPEED) {
+    lastLevel = digitalRead(PIN_TACH);
+    attachInterrupt(digitalPinToInterrupt(PIN_TACH), tachISR, CHANGE);
+  }
   flowInit();
   readPressure();
   readBattery();
@@ -871,5 +909,20 @@ void loop() {
     Serial.printf("act=%s req=%s valve=%d trip=%s spray=%d pump=%d P=%.1f Pt=%.1f V=%.2f\n",
       MODE_NAMES[activeMode], MODE_NAMES[requestedMode], (int)valveState,
       TRIP_NAMES[trip], sprayActive, pumpOn, pressurePsi, pressureTargetPsi, batteryV);
+
+    Serial.print("Pulses: ");
+    Serial.print(speedPulseCount);
+
+    Serial.print(" || RPM: ");
+    Serial.print(speedRpm, 2);
+
+    Serial.print(" || Speed: ");
+    Serial.print(speedMps * 3.6f, 2);
+    Serial.println(" km/h");
+
+    Serial.print("Speed: ");
+    Serial.print(speedMps, 2);
+    Serial.println(" m/s");
+    
   }
 }

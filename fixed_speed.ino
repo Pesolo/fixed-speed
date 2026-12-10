@@ -86,16 +86,19 @@ const float SENSOR_V_MIN = 0.0f, SENSOR_V_MAX = 3.6f;
 // --- speed (tach)
 // --- speed (push-button style pulse counting)
 const float    PULSES_PER_REV   = 4.0f;
-const float    WHEEL_DIAMETER_IN = 17.0f;
+const float    WHEEL_DIAMETER_IN = 15.0f;
 const float    WHEEL_DIAMETER_M  = WHEEL_DIAMETER_IN * 0.0254f;
 const float    WHEEL_CIRC_M      = PI * WHEEL_DIAMETER_M;
-const uint32_t SPEED_WINDOW_MS   = 2000;
+const uint32_t SPEED_WINDOW_MS   = 3000;
 const uint32_t TACH_DEBOUNCE_US  = 20000;   // 20 ms, tune for your sensor
 const float    SPEED_ALPHA       = 0.3f;
 const int      TACH_INPUT_MODE   = INPUT; // use INPUT if you rely only on an external pull-up
 const bool  USE_FIXED_SPEED = false;        // was true; false enables the real sensor
 const float FIXED_SPEED_KMH = 3.0f;
 const float FIXED_SPEED_MPS = FIXED_SPEED_KMH / 3.6f;
+const uint32_t SPEED_STALL_TIMEOUT_MS = 6000;
+volatile uint32_t lastPulseMs = 0;       // time of last valid tach pulse
+volatile bool pendingStallEvent = false; // consumed by netTask
 
 // --- flow sensor
 const float PULSES_PER_LITRE = 450.0f;
@@ -170,11 +173,7 @@ unsigned long circulatePumpStarted = 0;
 volatile bool circulateRestartRequest = false;  // set by MQTT task, consumed in loop()
 
 
-// Battery-low confirmation timer
-const uint32_t BATTERY_LOW_CONFIRM_MS = 60000; // 1 minute
 
-bool batteryLowTiming = false;
-uint32_t batteryLowSince = 0;
 const float BATTERY_RESUME_PCT = 25.0f;   // must recover above this to clear the trip (tune)
 bool batteryBlocked = false;
 // =====================================================
@@ -196,9 +195,7 @@ Mode valveTargetMode = MODE_STANDBY;
 
 uint32_t valveMoveStarted = 0;
 
-bool valveMoving() {
-  return valveState == VALVE_MOVING;
-}
+
 
 void setValvePosition(Mode m) {
 
@@ -226,8 +223,7 @@ void setValvePosition(Mode m) {
   }
 }
 
-// Preserve the original behavior: a setpoint can start spray by itself.
-// Fill is the only valve mode that explicitly blocks spraying.
+
 bool waterLevelLow();
 
 bool modeAllowsSpray() {
@@ -258,6 +254,7 @@ void startValveMovement(Mode m) {
 
 void updateValveMovement() {
 
+
   if (millis() - valveMoveStarted >= VALVE_TRAVEL_TIME) {
 
     // Hold the position: spray keeps both relays ON, other modes keep them OFF.
@@ -268,23 +265,14 @@ void updateValveMovement() {
   }
 }
 
-void tripValveAction(Trip t) {
+void tripValveAction() {
 
   // All safety trips stop the pump.
   sprayActive = false;
   setPump(false);
 
-  if (t == TRIP_OVERPRESSURE) {
-
-    requestedMode = MODE_CIRCULATE;
-
-  } else {
-
-    // Low water, sensor fault, temperature fault
-    // and battery fault all enter standby.
-    requestedMode = MODE_STANDBY;
-
-  }
+  // All safety trips enter standby.
+  requestedMode = MODE_STANDBY;
 
   // Request safe valve movement.
   if (valveState != VALVE_MOVING) {
@@ -297,12 +285,6 @@ float readPumpTempC() {
   return NAN;
 }
 
-// Water level is determined by the debounced digital sensors below.
-bool waterLevelLow();
-
-float overpressureLimitPsi() {
- return REGULATOR_PSI;;
-}
 
 // =====================================================
 // 4. BATTERY, PRESSURE AND WATER LEVEL
@@ -321,8 +303,8 @@ float batteryPercent(float v) {
 
 void readBattery() {
   uint32_t sum = 0;
-  for (int i = 0; i < 30; i++) sum += analogReadMilliVolts(PIN_BATTERY);
-  batteryV   = (sum / 30.0f) / 1000.0f * BATT_DIVIDER * BATT_CAL;
+  for (int i = 0; i < 20; i++) sum += analogReadMilliVolts(PIN_BATTERY);
+  batteryV   = (sum / 20.0f) / 1000.0f * BATT_DIVIDER * BATT_CAL;
   batteryPct = batteryPercent(batteryV);
 }
 
@@ -416,7 +398,10 @@ void IRAM_ATTR tachISR() {
   if (now - lastEdgeUs < TACH_DEBOUNCE_US) return;
   lastEdgeUs = now;
   int level = digitalRead(PIN_TACH);
-  if (level == LOW && lastLevel == HIGH) windowPulses++;   // real HIGH->LOW only
+  if (level == LOW && lastLevel == HIGH) {
+  windowPulses++;
+  lastPulseMs = millis();
+}  
   lastLevel = level;
 }
 
@@ -489,6 +474,35 @@ void updateSpeed() {
 pcnt_unit_handle_t flowUnit = NULL;
 uint32_t lastFlowMs = 0;
 uint64_t flowPulses = 0;
+
+void checkSpeedStall() {
+  if (USE_FIXED_SPEED) return;
+
+  static bool wasArmed = false;
+  bool armed = modeAllowsSpray();
+
+  if (!armed) { wasArmed = false; return; }
+
+  uint32_t now = millis();
+
+  // First cycle of spray: start the 6 s window from now.
+  if (!wasArmed) {
+    wasArmed = true;
+    lastPulseMs = now;
+    return;
+  }
+
+  if (now - lastPulseMs >= SPEED_STALL_TIMEOUT_MS) {
+    speedMps = 0.0f;
+    speedRpm = 0.0f;
+    sprayActive = false;
+    setPump(false);
+    requestedMode = MODE_STANDBY;   
+    pendingStallEvent = true;
+    wasArmed = false;
+  }
+}
+
 
 void flowInit() {
   pinMode(PIN_FLOW, INPUT_PULLUP);
@@ -632,7 +646,7 @@ Trip checkTrips() {
       pressureSensorV > SENSOR_V_MAX)
     return TRIP_SENSOR_FAULT;
 
-  if (pressurePsi > overpressureLimitPsi())
+  if (pressurePsi > REGULATOR_PSI)
     return TRIP_OVERPRESSURE;
 
   if (HAVE_TEMP_SENSOR &&
@@ -670,7 +684,7 @@ void handleTrips() {
     trip = t;
     sprayActive = false;
     setPump(false);
-    tripValveAction(t);
+    tripValveAction();
     pendingTripEvent = t;
   }
 }
@@ -690,7 +704,6 @@ void syncMode() {
 if (m != activeMode) {
 
   circulatePumpActive = false;
-  setPump(false);
 
   startValveMovement(m);
 }
@@ -733,11 +746,11 @@ void publishTelemetry() {
 
 void publishTripEvent(Trip t) {
   String j = "{\"event\":\"trip\",\"trip\":\"" + String(TRIP_NAMES[t]) + "\"";
-  if (t == TRIP_OVERPRESSURE) j += ",\"message\":\"Overpressure: system moved to circulate mode\"";
+  if (t == TRIP_OVERPRESSURE) j += ",\"message\":\"Overpressure: system moved to standby mode\"";
   else if (t == TRIP_WATER_LOW) j += ",\"message\":\"Low water: system placed in standby mode\",\"water_state\":\"" + String(waterState()) + "\"";
   else if (t == TRIP_BATTERY_LOW) j += ",\"message\":\"Battery at or below 20 percent: system placed in standby\"";
   j += "}";
-  mqtt.publish((PREFIX + "/event").c_str(), j.c_str());
+   mqtt.publish((PREFIX + "/event").c_str(), j.c_str());
 }
 
 // Commands: <PREFIX>/cmd/setpoint (L per metre), standby, circulate, fill, reset
@@ -776,7 +789,7 @@ if (!strcmp(cmd, "setpoint")) {
   requestedMode = MODE_STANDBY;
 
 } else if (!strcmp(cmd, "circulate") && commandOn) {
-  circulateRestartRequest = true;   // ignored unless the 2 min cycle has finished
+  circulateRestartRequest = true;   // ignored unless the 1 min cycle has finished
   requestedMode = MODE_CIRCULATE;
 
 } else if (!strcmp(cmd, "fill") && commandOn) {
@@ -808,6 +821,11 @@ void netTask(void*) {
           Trip eventTrip = pendingTripEvent;
           pendingTripEvent = TRIP_NONE;
           publishTripEvent(eventTrip);
+        }
+        if (pendingStallEvent) {
+          pendingStallEvent = false;
+          mqtt.publish((PREFIX + "/event").c_str(),
+          "{\"event\":\"speed_timeout\",\"message\":\"No speed pulses for 6 s: system placed in standby\"}");
         }
         if (millis() - lastPub >= 2000) { lastPub = millis(); publishTelemetry(); }
       }
@@ -884,6 +902,8 @@ void loop() {
     // Check safety conditions first.
     handleTrips();
 
+    checkSpeedStall();
+
     // Synchronize requested operating mode.
     syncMode();
 
@@ -910,19 +930,17 @@ void loop() {
       MODE_NAMES[activeMode], MODE_NAMES[requestedMode], (int)valveState,
       TRIP_NAMES[trip], sprayActive, pumpOn, pressurePsi, pressureTargetPsi, batteryV);
 
+    Serial.printf("sincePulse=%lu ms  armed=%d  req=%s\n",
+      (unsigned long)(millis() - lastPulseMs),
+      (int)modeAllowsSpray(),
+      MODE_NAMES[requestedMode]);
+
     Serial.print("Pulses: ");
     Serial.print(speedPulseCount);
-
     Serial.print(" || RPM: ");
     Serial.print(speedRpm, 2);
-
     Serial.print(" || Speed: ");
-    Serial.print(speedMps * 3.6f, 2);
-    Serial.println(" km/h");
-
-    Serial.print("Speed: ");
     Serial.print(speedMps, 2);
     Serial.println(" m/s");
-    
   }
 }
